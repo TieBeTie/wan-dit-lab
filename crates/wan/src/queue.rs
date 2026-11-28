@@ -303,22 +303,33 @@ pub fn main(argv: &[String]) -> i32 {
 /// Parse a normal invocation and run GPU work when its queue ticket is ready.
 pub fn run(argv: &[String]) -> crate::Result<()> {
     let args = crate::parse_from(argv)?;
+    // Send a prompt to an existing Live session.
     if let Some(p) = &args.send {
         crate::prompts::send(p.cut, &p.text, live_protocol::PORT)?;
         return Ok(());
     }
+    // Print the resolved configuration without starting a run.
     if args.command == "plan" {
         println!("{}", serde_json::to_string_pretty(&args.pipeline.value())?);
         return Ok(());
     }
+    // Validate prompt scripts before joining the queue.
     let _ = crate::generation::sequences(&args.pipeline.generate.prompts)?;
+    run_when_ready(args, argv)
+}
+
+/// Wait for the GPU, then run the requested pipeline and release its ticket.
+fn run_when_ready(args: crate::Args, argv: &[String]) -> crate::Result<()> {
+    // Record the config path in the queue ticket.
     let config = argv.iter().position(|a| a == "--config").and_then(|i| argv.get(i + 1))
         .map(|c| crate::root().join(c));
+    // A search child shares its parent's active ticket.
     let inherited = std::env::var(HELD).ok().filter(|id| held(&dir(), id, &system_processes()));
     if let Some(id) = &inherited {
         println!("[очередь] внутри задания {id}");
         return crate::gpu(args);
     }
+    // Wait for the GPU, run, and record the result.
     let ticket = enter(argv, config.as_deref())?;
     let result = crate::gpu(args);
     ticket.finish(if result.is_ok() { 0 } else { 1 });
