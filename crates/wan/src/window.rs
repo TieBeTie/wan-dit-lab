@@ -59,12 +59,7 @@ fn generate<M: crate::telemetry::Probe>(args: Args, load: Load, inbox: Inbox, fr
         for (_, steps) in script { generator.script(&steps, &mut emit)?; }
         return generator.finish_metrics();
     }
-    let first = if let Some(text) = args.pipeline.generate.prompts.initial() { Prompt { cut: Cut::Same, text: text.into() } }
-            else { crate::stage::detail("waiting for a prompt"); loop {
-                if status.lock().unwrap().closed { return generator.finish_metrics(); }
-                if let Some(p) = inbox.take() { break p; }
-                std::thread::sleep(Duration::from_millis(20));
-            } };
+    let Some(first) = first_prompt(&args, &inbox, &status) else { return generator.finish_metrics() };
     generator.request(first)?;
     generator.poll(true)?;
     loop {
@@ -73,6 +68,19 @@ fn generate<M: crate::telemetry::Probe>(args: Args, load: Load, inbox: Inbox, fr
         emit(drained, &generator.video, &generator.active().unwrap().text)?;
         let chunk = generator.advance()?;
         if emit(chunk, &generator.video, &generator.active().unwrap().text).is_err() { return generator.finish_metrics(); }
+    }
+}
+
+/// Use the configured prompt, or wait for one while the window stays open.
+fn first_prompt(args: &Args, inbox: &Inbox, status: &Mutex<Status>) -> Option<Prompt> {
+    if let Some(text) = args.pipeline.generate.prompts.initial() {
+        return Some(Prompt { cut: Cut::Same, text: text.into() });
+    }
+    crate::stage::detail("waiting for a prompt");
+    loop {
+        if status.lock().unwrap().closed { return None; }
+        if let Some(prompt) = inbox.take() { return Some(prompt); }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
