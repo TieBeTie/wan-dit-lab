@@ -300,6 +300,31 @@ pub fn main(argv: &[String]) -> i32 {
     }
 }
 
+/// Parse a normal invocation and run GPU work when its queue ticket is ready.
+pub fn run(argv: &[String]) -> crate::Result<()> {
+    let args = crate::parse_from(argv)?;
+    if let Some(p) = &args.send {
+        crate::prompts::send(p.cut, &p.text, live_protocol::PORT)?;
+        return Ok(());
+    }
+    if args.command == "plan" {
+        println!("{}", serde_json::to_string_pretty(&args.pipeline.value())?);
+        return Ok(());
+    }
+    let _ = crate::generation::sequences(&args.pipeline.generate.prompts)?;
+    let config = argv.iter().position(|a| a == "--config").and_then(|i| argv.get(i + 1))
+        .map(|c| crate::root().join(c));
+    let inherited = std::env::var(HELD).ok().filter(|id| held(&dir(), id, &system_processes()));
+    if let Some(id) = &inherited {
+        println!("[очередь] внутри задания {id}");
+        return crate::gpu(args);
+    }
+    let ticket = enter(argv, config.as_deref())?;
+    let result = crate::gpu(args);
+    ticket.finish(if result.is_ok() { 0 } else { 1 });
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

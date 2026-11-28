@@ -151,28 +151,7 @@ wan migrate [--check]");
     if argv.first().map(String::as_str) == Some("migrate") { std::process::exit(migrate::main(&argv[1..])); }
     if argv.first().map(String::as_str) == Some("search") { std::process::exit(search::main(&argv[1..])); }
     if argv.first().map(String::as_str) == Some("descent") { std::process::exit(descent::main(&argv[1..])); }
-    run_pipeline(&argv)
-}
-
-fn run_pipeline(argv: &[String]) -> Result<()> {
-    let args = parse_from(argv)?;
-    if let Some(p) = &args.send { prompts::send(p.cut, &p.text, live_protocol::PORT)?; return Ok(()); }
-    if args.command == "plan" { println!("{}", serde_json::to_string_pretty(&args.pipeline.value())?); return Ok(()); }
-    // Resolve prompt scripts before any expensive preparation or GPU allocation.
-    let _ = generation::sequences(&args.pipeline.generate.prompts)?;
-    run_queued(args, argv)
-}
-
-fn run_queued(args: Args, argv: &[String]) -> Result<()> {
-    // One GPU, one run: wait in the queue (artifacts/queue) for this run's turn, then hold the card until the end.
-    let config = argv.iter().position(|a| a == "--config").and_then(|i| argv.get(i + 1)).map(|c| root().join(c));
-    // A run started by `wan search` runs inside the search's ticket.
-    let inherited = std::env::var(queue::HELD).ok().filter(|id| queue::held(&queue::dir(), id, &queue::system_processes()));
-    if let Some(id) = &inherited { println!("[очередь] внутри задания {id}"); return gpu(args); }
-    let ticket = queue::enter(argv, config.as_deref())?;
-    let result = gpu(args);
-    ticket.finish(if result.is_ok() { 0 } else { 1 });
-    result
+    queue::run(&argv)
 }
 
 fn gpu(args: Args) -> Result<()> {
