@@ -14,12 +14,7 @@ use crate::manifest;
 pub fn load(args: &Args) -> Result<(Video, T5, DeviceBuffer)> {
     crate::budget::configure(args.pipeline.generate.offloading.ram_margin_fraction);
     let manifest = manifest::Manifest::read_for(&args.packages(), &args.pipeline.export.kernels)?;
-    let operators: Vec<PathBuf> = ["live_w4a4", "live_sage"].iter()
-        .map(|n| root().join("ops").join("build").join(format!("{n}.dll"))).collect();
-    crate::stage::enter(crate::stage::Step::Runtime);
-    let runtime = aoti::Runtime::load(&aoti::Runtime::default_torch_lib(), &operators)?;
-    let gpu = Gpu::new()?;
-    gpu.bind()?;
+    let (runtime, gpu) = load_gpu()?;
     #[cfg(feature = "debug-tools")]
     let used = |what: &str| {
         let (free, total) = gpu.memory().unwrap_or((0, 0));
@@ -29,6 +24,26 @@ pub fn load(args: &Args) -> Result<(Video, T5, DeviceBuffer)> {
     };
     #[cfg(feature = "debug-tools")]
     used("the context and the operators");
+    let video = load_video(args, manifest, &runtime)?;
+    #[cfg(feature = "debug-tools")]
+    used("the video's packages and buffers");
+    let (t5, embeddings) = load_text_encoder(args, &video, &runtime, &gpu)?;
+    #[cfg(feature = "debug-tools")]
+    used("T5");
+    Ok((video, t5, embeddings))
+}
+
+fn load_gpu() -> Result<(aoti::Runtime, Gpu)> {
+    let operators: Vec<PathBuf> = ["live_w4a4", "live_sage"].iter()
+        .map(|n| root().join("ops").join("build").join(format!("{n}.dll"))).collect();
+    crate::stage::enter(crate::stage::Step::Runtime);
+    let runtime = aoti::Runtime::load(&aoti::Runtime::default_torch_lib(), &operators)?;
+    let gpu = Gpu::new()?;
+    gpu.bind()?;
+    Ok((runtime, gpu))
+}
+
+fn load_video(args: &Args, manifest: manifest::Manifest, runtime: &aoti::Runtime) -> Result<Video> {
     crate::stage::enter(crate::stage::Step::Video);
     let mut video = Video::load(&args.packages(), manifest, runtime.clone(), args.pipeline.generate.seed, &args.pipeline.generate.offloading)?;
     if video.m.hw_rows > 0 {
@@ -40,8 +55,10 @@ pub fn load(args: &Args) -> Result<(Video, T5, DeviceBuffer)> {
                       g.debug.includes(crate::config::DebugTool::Descent), g.seed)?;
     video.set_kv_write(g.debug.includes(crate::config::DebugTool::KvWrite), g.kv_probe.as_deref().unwrap_or(&[]))?;
     video.set_cache_write(g.cache_write);
-    #[cfg(feature = "debug-tools")]
-    used("the video's packages and buffers");
+    Ok(video)
+}
+
+fn load_text_encoder(args: &Args, video: &Video, runtime: &aoti::Runtime, gpu: &Gpu) -> Result<(T5, DeviceBuffer)> {
     crate::stage::enter(crate::stage::Step::T5);
     let spec = video.m.t5.clone().ok_or("mvp1.json has no T5: export it with export_live.py")?;
     let mut t5_weights = args.pipeline.generate.offloading.t5.clone();
@@ -63,10 +80,8 @@ pub fn load(args: &Args) -> Result<(Video, T5, DeviceBuffer)> {
     let reserve = off.margin_bytes(total as usize) + off.activation_bytes(spec.activation_bytes)? + video.m.generation_workspace_bytes;
     let key = crate::config::Placement::key(off, &std::fs::read_to_string(args.packages().join("mvp1.json"))?);
     t5.configure_prefetch(off, reserve, &args.packages(), key, video.t5_slot_depth.clone(), &video.compute)?;
-    #[cfg(feature = "debug-tools")]
-    used("T5");
     let embeddings = DeviceBuffer::new(video.m.text_len * video.m.text_dim * 4)?;
-    Ok((video, t5, embeddings))
+    Ok((t5, embeddings))
 }
 
 /// GPU bytes T5's resident rows may take: what is free beyond the reserve, the model's workspace and what the
