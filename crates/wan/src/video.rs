@@ -392,7 +392,7 @@ impl Video {
         self.kv_write = on.then(|| crate::kvwrite::Report::new(self.m.blocks));
         self.kv_probe = if on { probe.to_vec() } else { Vec::new() };
         self.probe_x = probe_x;
-        self.cache_write = config.cache_write;
+        self.cache_write = mode;
         Ok(())
     }
     pub fn kv_write(&self) -> Option<&crate::kvwrite::Report> { self.kv_write.as_ref() }
