@@ -378,9 +378,9 @@ impl Video {
     pub fn descent(&self) -> Option<&Descent> { self.descent.as_ref() }
 
     /// Configure cache writes and the optional comparison of each block's keys and values.
-    pub fn set_kv_cache_write(&mut self, config: &crate::config::Generate) -> Result<()> {
-        let on = config.debug.includes(crate::config::DebugTool::KvWrite);
-        let probe = config.kv_probe.as_deref().unwrap_or(&[]);
+    pub fn set_kv_cache_write(&mut self, mode: crate::config::CacheWrite, debug: &crate::config::DebugSelection,
+                              probe: &[f64]) -> Result<()> {
+        let on = debug.includes(crate::config::DebugTool::KvWrite);
         if on && !matches!(self.kv, Kv::Resident(_)) {
             return Err("debug kv_write needs the KV cache on the GPU (offloading.resources.kv_cache vram)".into());
         }

@@ -53,7 +53,7 @@ fn load_video(args: &Args, manifest: manifest::Manifest, runtime: &aoti::Runtime
     let g = &args.pipeline.generate;
     video.set_descent(&args.packages(), g.descent.as_ref(), &g.sampling, args.pipeline.export.sampling.timestep_shift,
                       g.debug.includes(crate::config::DebugTool::Descent), g.seed)?;
-    video.set_kv_cache_write(g)?;
+    video.set_kv_cache_write(g.cache_write, &g.debug, g.kv_probe.as_deref().unwrap_or(&[]))?;
     Ok(video)
 }
 
