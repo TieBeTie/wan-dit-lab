@@ -154,41 +154,80 @@ wan migrate [--check]");
     queue::run(&argv)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    Live,
+    Offline,
+    Check,
+    Render,
+    Bench,
+}
+
+impl RunMode {
+    fn from_args(args: &Args) -> Self {
+        match args.command.as_str() {
+            "run" if args.pipeline.generate.mode == config::Mode::Offline => Self::Offline,
+            "check" => Self::Check,
+            "render" => Self::Render,
+            "bench" => Self::Bench,
+            _ => Self::Live,
+        }
+    }
+}
+
 fn gpu(args: Args, script: Vec<generation::Sequence>) -> Result<()> {
+    if args.command == "export" {
+        return pipeline::prepare(&args.pipeline);
+    }
     #[cfg(not(feature = "fps"))]
-    if args.command != "export" && args.pipeline.generate.debug.enabled() {
+    if args.pipeline.generate.debug.enabled() {
         return Err("this executable was built without diagnostics; use debug=false or rebuild with feature fps".into());
     }
-    if args.command == "export" { return pipeline::prepare(&args.pipeline); }
-    // the window opens first and prepares the packages behind its loading screen; the rest prepare here
-    if !windowed(&args) { pipeline::prepare(&args.pipeline)?; }
+    let mode = RunMode::from_args(&args);
+    // Live prepares packages in the generation thread after opening the loading screen.
+    if mode != RunMode::Live {
+        pipeline::prepare(&args.pipeline)?;
+    }
+    execute_with_metrics(mode, args, script)
+}
+
+fn execute_with_metrics(mode: RunMode, args: Args, script: Vec<generation::Sequence>) -> Result<()> {
     #[cfg(feature = "fps")]
     if args.pipeline.generate.debug.enabled() {
         let metrics = telemetry::Metrics::spawn(&args.pipeline.generate.drain, &args.pipeline.generate.debug)?;
-        return execute(args, script, metrics);
+        return execute(mode, args, script, metrics);
     }
-    execute(args, script, telemetry::Off)
+    execute(mode, args, script, telemetry::Off)
 }
 
-/// Whether this run shows the window (see execute): a live run, not offline, bench, check or render.
-fn windowed(args: &Args) -> bool {
-    !(args.command == "run" && args.pipeline.generate.mode == config::Mode::Offline)
-        && !["check", "render", "bench"].contains(&args.command.as_str())
+fn prepare_live_runtime(args: &Args) -> Result<(video::Video, t5::T5, gpu::DeviceBuffer)> {
+    stage::enter(stage::Step::Packages);
+    pipeline::prepare(&args.pipeline)?;
+    load(args)
 }
 
-fn execute<M: telemetry::Probe>(args: Args, script: Vec<generation::Sequence>, metrics: M) -> Result<()> {
-    if args.command == "run" && args.pipeline.generate.mode == config::Mode::Offline {
-        return offline::run(&args, load(&args)?, script, metrics);
-    }
-    match args.command.as_str() {
+fn execute<M: telemetry::Probe>(
+    mode: RunMode,
+    args: Args,
+    script: Vec<generation::Sequence>,
+    metrics: M,
+) -> Result<()> {
+    match mode {
+        RunMode::Live => window::run(args, prepare_live_runtime, script, metrics),
+        RunMode::Offline => offline::run(&args, load(&args)?, script, metrics),
         #[cfg(feature = "debug-tools")]
-        "check" => measure::check(&args.reference, load(&args)?),
+        RunMode::Check => measure::check(&args.reference, load(&args)?),
         #[cfg(feature = "debug-tools")]
-        "render" => measure::render(&args.reference, load(&args)?),
+        RunMode::Render => measure::render(&args.reference, load(&args)?),
         #[cfg(not(feature = "debug-tools"))]
-        "check" | "render" => Err("check and render need wan-debug.exe".into()),
-        "bench" => measure::bench(load(&args)?, args.pipeline.generate.prompts.initial().ok_or("bench needs an initial prompt")?, args.chunks, args.serial, metrics),
-        _ => window::run(args, load, script, metrics),
+        RunMode::Check | RunMode::Render => Err("check and render need wan-debug.exe".into()),
+        RunMode::Bench => measure::bench(
+            load(&args)?,
+            args.pipeline.generate.prompts.initial().ok_or("bench needs an initial prompt")?,
+            args.chunks,
+            args.serial,
+            metrics,
+        ),
     }
 }
 
