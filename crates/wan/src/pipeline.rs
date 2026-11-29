@@ -2,7 +2,16 @@
 use std::io::BufRead;
 
 use crate::config::Config;
-use crate::video::Result;
+use crate::gpu::DeviceBuffer;
+use crate::t5::T5;
+use crate::video::{Result, Video};
+use crate::Args;
+
+pub fn prepare_runtime(args: &Args) -> Result<(Video, T5, DeviceBuffer)> {
+    crate::stage::enter(crate::stage::Step::Packages);
+    prepare(&args.pipeline)?;
+    crate::runtime::load(args)
+}
 
 /// Exports and checks the packages in a child (scripts/conversion/prepare_live.py). Its output goes on to this
 /// process's output line by line, and each line is the loading screen's detail of the step.

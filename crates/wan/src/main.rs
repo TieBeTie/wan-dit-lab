@@ -135,8 +135,6 @@ fn parse_from(argv: &[String]) -> Result<Args> {
     a.pipeline.validate()?;
     Ok(a)
 }
-// Kept as direct functions for the diagnostic callers; no configuration work in the chunk loop.
-use runtime::load;
 #[cfg(feature = "debug-tools")]
 use runtime::set_prompt;
 
@@ -154,7 +152,6 @@ wan migrate [--check]");
     queue::run(&argv)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum RunMode {
     Live,
     Offline,
@@ -183,12 +180,7 @@ fn gpu(args: Args, script: Vec<generation::Sequence>) -> Result<()> {
     if args.pipeline.generate.debug.enabled() {
         return Err("this executable was built without diagnostics; use debug=false or rebuild with feature fps".into());
     }
-    let mode = RunMode::from_args(&args);
-    // Live prepares packages in the generation thread after opening the loading screen.
-    if mode != RunMode::Live {
-        pipeline::prepare(&args.pipeline)?;
-    }
-    execute_with_metrics(mode, args, script)
+    execute_with_metrics(RunMode::from_args(&args), args, script)
 }
 
 fn execute_with_metrics(mode: RunMode, args: Args, script: Vec<generation::Sequence>) -> Result<()> {
@@ -200,12 +192,6 @@ fn execute_with_metrics(mode: RunMode, args: Args, script: Vec<generation::Seque
     execute(mode, args, script, telemetry::Off)
 }
 
-fn prepare_live_runtime(args: &Args) -> Result<(video::Video, t5::T5, gpu::DeviceBuffer)> {
-    stage::enter(stage::Step::Packages);
-    pipeline::prepare(&args.pipeline)?;
-    load(args)
-}
-
 fn execute<M: telemetry::Probe>(
     mode: RunMode,
     args: Args,
@@ -213,16 +199,19 @@ fn execute<M: telemetry::Probe>(
     metrics: M,
 ) -> Result<()> {
     match mode {
-        RunMode::Live => window::run(args, prepare_live_runtime, script, metrics),
-        RunMode::Offline => offline::run(&args, load(&args)?, script, metrics),
+        RunMode::Live => window::run(args, script, metrics),
+        RunMode::Offline => offline::run(&args, pipeline::prepare_runtime(&args)?, script, metrics),
         #[cfg(feature = "debug-tools")]
-        RunMode::Check => measure::check(&args.reference, load(&args)?),
+        RunMode::Check => measure::check(&args.reference, pipeline::prepare_runtime(&args)?),
         #[cfg(feature = "debug-tools")]
-        RunMode::Render => measure::render(&args.reference, load(&args)?),
+        RunMode::Render => measure::render(&args.reference, pipeline::prepare_runtime(&args)?),
         #[cfg(not(feature = "debug-tools"))]
-        RunMode::Check | RunMode::Render => Err("check and render need wan-debug.exe".into()),
+        RunMode::Check | RunMode::Render => {
+            pipeline::prepare(&args.pipeline)?;
+            Err("check and render need wan-debug.exe".into())
+        }
         RunMode::Bench => measure::bench(
-            load(&args)?,
+            pipeline::prepare_runtime(&args)?,
             args.pipeline.generate.prompts.initial().ok_or("bench needs an initial prompt")?,
             args.chunks,
             args.serial,
@@ -243,7 +232,7 @@ mod kernel_tests {
         manifest["kernels"]["cross_attention"] = serde_json::json!(["efficient"]);
         std::fs::write(dir.join("mvp1.json"), manifest.to_string()).unwrap();
         args.pipeline.export.output = dir.clone();
-        let error = load(&args).err().expect("mismatched packages loaded").to_string();
+        let error = runtime::load(&args).err().expect("mismatched packages loaded").to_string();
         assert!(error.contains("cross_attention"), "runtime touched before validation: {error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

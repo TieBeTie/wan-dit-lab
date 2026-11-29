@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use live_protocol::Cut;
 
-use crate::gpu::DeviceBuffer;
 use crate::prompts::{Inbox, Prompt};
-use crate::t5::T5;
 use crate::video::{Result, Video};
 use crate::Args;
 
@@ -31,13 +29,11 @@ struct Status {
     closed: bool,
 }
 
-type PrepareRuntime = fn(&Args) -> Result<(Video, T5, DeviceBuffer)>;
-
 /// Both scripted playback and interactive prompts use the common generator.
-fn generate<M: crate::telemetry::Probe>(args: Args, prepare_runtime: PrepareRuntime, inbox: Inbox, frames: std::sync::mpsc::SyncSender<Vec<u8>>,
+fn generate<M: crate::telemetry::Probe>(args: Args, inbox: Inbox, frames: std::sync::mpsc::SyncSender<Vec<u8>>,
             status: Arc<Mutex<Status>>, repaint: egui::Context, script: Vec<crate::generation::Sequence>,
             metrics: M) -> Result<()> {
-    let runtime = prepare_runtime(&args)?;
+    let runtime = crate::pipeline::prepare_runtime(&args)?;
     let mut generator = crate::generation::Generator::new(runtime)?.observe(metrics);
     crate::stage::enter(crate::stage::Step::FirstChunk);
     let mut started = Instant::now();
@@ -224,7 +220,7 @@ fn short(text: &str, n: usize) -> String {
     text.chars().take(n).collect()
 }
 
-pub fn run<M: crate::telemetry::Probe>(args: Args, prepare_runtime: PrepareRuntime, script: Vec<crate::generation::Sequence>, metrics: M) -> Result<()> {
+pub fn run<M: crate::telemetry::Probe>(args: Args, script: Vec<crate::generation::Sequence>, metrics: M) -> Result<()> {
     // the size from the configuration, not from the packages: the window opens before they are prepared
     let video = &args.pipeline.export.video;
     let (height, width) = video.size.split_once('x').and_then(|(h, w)| Some((h.parse::<usize>().ok()?, w.parse::<usize>().ok()?)))
@@ -252,7 +248,7 @@ pub fn run<M: crate::telemetry::Probe>(args: Args, prepare_runtime: PrepareRunti
         let repaint = cc.egui_ctx.clone();
         crate::look::style(&cc.egui_ctx);
         *generating_thread = Some(std::thread::Builder::new().name("generate".into()).spawn(move || {
-            if let Err(e) = generate(args, prepare_runtime, generator_inbox, tx, generating.clone(), repaint.clone(), script, metrics) {
+            if let Err(e) = generate(args, generator_inbox, tx, generating.clone(), repaint.clone(), script, metrics) {
                 eprintln!("error: {e}");
                 generating.lock().unwrap().error = Some(e.to_string());
                 repaint.request_repaint();
@@ -335,7 +331,7 @@ mod tests {
         let status = Arc::new(Mutex::new(Status::default()));
         let generating = {
             let inbox = inbox.clone();
-            std::thread::spawn(move || generate(args, crate::prepare_live_runtime, inbox, tx, status, egui::Context::default(), Vec::new(), crate::telemetry::Off))
+            std::thread::spawn(move || generate(args, inbox, tx, status, egui::Context::default(), Vec::new(), crate::telemetry::Off))
         };
         // a chunk's frames come together; a chunk begins where a frame comes 0.3 s or more after the one before
         let mut chunks: Vec<Instant> = Vec::new();
