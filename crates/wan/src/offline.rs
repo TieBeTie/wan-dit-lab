@@ -69,13 +69,13 @@ fn stamp() -> String {
 
 /// The chains `ids` of configs/prompts/demo_chains.json (all of them when empty) into
 /// ~/Documents/Experiments/DIT/outputs/demo_chains/<time>/<id>.mp4, with run.json beside them.
-pub fn run<M: crate::telemetry::Probe>(args: &crate::Args, loaded: (crate::Video, crate::T5, crate::DeviceBuffer), metrics: M) -> crate::Result<()> {
+pub fn run<M: crate::telemetry::Probe>(args: &crate::Args, loaded: (crate::Video, crate::T5, crate::DeviceBuffer),
+                                     mut sequences: Vec<crate::generation::Sequence>, metrics: M) -> crate::Result<()> {
     use std::io::Write;
     use crate::config::PromptSource;
     use crate::generation::Generator;
     let g = &args.pipeline.generate;
     let output = g.output.as_ref().ok_or("offline output is required")?;
-    let mut sequences = crate::generation::sequences(&g.prompts)?;
     let home = std::path::PathBuf::from(std::env::var("USERPROFILE")?);
     let directory = if let Ok(relative) = output.directory.strip_prefix("outputs") {
         home.join("Documents/Experiments/DIT/outputs").join(relative)
@@ -128,7 +128,6 @@ pub fn run<M: crate::telemetry::Probe>(args: &crate::Args, loaded: (crate::Video
         None => out.clone(),
     };
     for (index, (id, steps)) in sequences.iter().enumerate() {
-        let mut actual_steps: Vec<Step> = Vec::new();
         let path = point_out.join(format!("{id}.mp4"));
         let mut a = ffmpeg_args(h,w,fps,&path);
         // Encoding is explicit in the offline config; validation currently supports this codec/pixel format.
@@ -144,30 +143,17 @@ pub fn run<M: crate::telemetry::Probe>(args: &crate::Args, loaded: (crate::Video
             Ok(())
         };
         let result = if interactive {
-            (|| -> crate::Result<()> {
-                generator.request(crate::Prompt { cut: steps[0].cut, text: steps[0].text.clone() })?;
-                emit(generator.poll(true)?, &generator.video, &steps[0].text)?;
-                let mut revision = 0;
-                for _ in 0..args.chunks {
-                    if let Some(p) = inbox.take() { generator.request(p)?; }
-                    emit(generator.poll(false)?, &generator.video, "")?;
-                    if revision != generator.revision() {
-                        let p = generator.active().unwrap();
-                        actual_steps.push(Step { cut: p.cut, text: p.text.clone(), chunks: 0 });
-                        revision = generator.revision();
-                    }
-                    emit(generator.advance()?, &generator.video, "")?;
-                    actual_steps.last_mut().unwrap().chunks += 1;
-                }
-                emit(generator.flush()?, &generator.video, "")?;
-                Ok(())
-            })()
-        } else { generator.script(steps, &mut emit) };
+            let first = crate::Prompt { cut: steps[0].cut, text: steps[0].text.clone() };
+            generator.interactive(first, &inbox, Some(args.chunks), &mut emit).map(Some)
+        } else { generator.script(steps, &mut emit).map(|()| None) };
         drop(emit);
         drop(input);
-        if let Err(e) = result { let _ = child.kill(); let _ = child.wait(); return Err(e); }
+        let actual_steps = match result {
+            Ok(steps) => steps,
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e); }
+        };
         if !child.wait()?.success() { return Err(format!("ffmpeg failed on {id}").into()); }
-        if point_index == 0 { actual_sequences.push((id.clone(), if interactive { actual_steps } else { steps.clone() })); }
+        if point_index == 0 { actual_sequences.push((id.clone(), actual_steps.unwrap_or_else(|| steps.clone()))); }
         println!("{}", path.display());
     }
     }

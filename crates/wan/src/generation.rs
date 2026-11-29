@@ -3,7 +3,7 @@ use live_protocol::Cut;
 use crate::config::PromptSource;
 use crate::encoder::Encoder;
 use crate::gpu::{DeviceBuffer, Event};
-use crate::prompts::{Prompt, Step, chain_steps};
+use crate::prompts::{Inbox, Prompt, Step, chain_steps};
 use crate::t5::T5;
 use crate::video::{Result, Video};
 
@@ -53,8 +53,6 @@ impl<M: crate::telemetry::Probe> Generator<M> {
                     revision: self.revision, pending: self.pending, metrics }
     }
     pub fn finish_metrics(&mut self) -> Result<()> { Ok(self.metrics.finish()?) }
-    pub fn active(&self) -> Option<&Prompt> { self.active.as_ref() }
-    pub fn revision(&self) -> u64 { self.revision }
     pub fn request(&mut self, p: Prompt) -> Result<()> {
         let text = crate::runtime::model_prompt(&self.video, &p);
         self.encoder.encode(p, text, read(&self.video)?)?;
@@ -97,6 +95,45 @@ impl<M: crate::telemetry::Probe> Generator<M> {
         self.metrics.drained(frames.len());
         Ok(frames)
     }
+    /// With a chunk limit, finish the video and return the prompts actually used.
+    pub fn interactive(
+        &mut self, first: Prompt, inbox: &Inbox, mut remaining: Option<usize>,
+        mut emit: impl FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>,
+    ) -> Result<Vec<Step>> {
+        self.request(first)?;
+        let frames = self.poll(true)?;
+        self.emit_ready(frames, &mut emit)?;
+        let mut steps: Vec<Step> = Vec::new();
+        let mut revision = 0;
+        while remaining != Some(0) {
+            if let Some(prompt) = inbox.take() { self.request(prompt)?; }
+            let frames = self.poll(false)?;
+            self.emit_ready(frames, &mut emit)?;
+            let frames = self.advance()?;
+            self.emit_ready(frames, &mut emit)?;
+            if let Some(left) = &mut remaining {
+                if revision != self.revision {
+                    let prompt = self.active.as_ref().ok_or("generation needs a first prompt")?;
+                    steps.push(Step { cut: prompt.cut, text: prompt.text.clone(), chunks: 0 });
+                    revision = self.revision;
+                }
+                steps.last_mut().expect("the first prompt creates a step").chunks += 1;
+                *left -= 1;
+            }
+        }
+        let frames = self.flush()?;
+        self.emit_ready(frames, &mut emit)?;
+        Ok(steps)
+    }
+
+    fn emit_ready(
+        &self, frames: Vec<Vec<u8>>, emit: &mut impl FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>,
+    ) -> Result<()> {
+        if frames.is_empty() { return Ok(()); }
+        let prompt = self.active.as_ref().ok_or("generation needs a first prompt")?;
+        emit(frames, &self.video, &prompt.text)
+    }
+
     /// Exactly the scripted number of chunks. The final queued decode is emitted once.
     pub fn script(&mut self, steps: &[Step], mut emit: impl FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>) -> Result<()> {
         for step in steps {
@@ -136,12 +173,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "measures CPU startup time for scripted generation"]
+    fn measure_script_preparation() {
+        use std::{hint::black_box, time::Instant};
+        let source = PromptSource::Script { file: "configs/prompts/demo_chains.json".into(), chains: vec![] };
+        let measure = |reads| {
+            let start = Instant::now();
+            for _ in 0..200 {
+                for _ in 0..reads { black_box(sequences(&source).unwrap()); }
+            }
+            start.elapsed().as_secs_f64() * 5.0
+        };
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for _ in 0..7 {
+            before.push(measure(2));
+            after.push(measure(1));
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!("Script preparation per run: {:.3} ms before, {:.3} ms after", before[3], after[3]);
+    }
+
+    #[test]
     #[ignore = "requires exported packages and CUDA"]
     fn scripted_output_drains_every_chunk_once_and_resets_decoder_for_new_videos() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
         struct Count(Arc<AtomicUsize>);
         impl crate::telemetry::Probe for Count {
             fn ready(&mut self, frames: usize) { self.0.fetch_add(frames, Ordering::Relaxed); }
+            fn drained(&mut self, frames: usize) { self.ready(frames); }
         }
         let args = crate::defaults(&crate::root().join("configs/mvp1.json"));
         let observed = Arc::new(AtomicUsize::new(0));
@@ -159,7 +220,12 @@ mod tests {
         assert_eq!(generator.video.copy_waits().unwrap(), (0, 0, 0.0), "normal generation still creates per-row GPU timing events");
         assert!(generator.flush().unwrap().is_empty(), "a decoded chunk was emitted twice");
         let mut next_frames = 0;
-        generator.script(&[step(Cut::New)], |chunk, _, _| { next_frames += chunk.len(); Ok(()) }).unwrap();
+        let first = step(Cut::New);
+        let actual = generator.interactive(
+            Prompt { cut: first.cut, text: first.text.clone() }, &Inbox::default(), Some(1),
+            |chunk, _, text| { assert_eq!(text, first.text); next_frames += chunk.len(); Ok(()) },
+        ).unwrap();
+        assert_eq!((actual.len(), actual[0].cut, actual[0].chunks), (1, Cut::New, 1));
         assert_eq!(next_frames, 29, "new video inherited decoder state");
         assert_eq!(observed.load(Ordering::Relaxed), 90);
     }

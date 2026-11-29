@@ -314,12 +314,12 @@ pub fn run(argv: &[String]) -> crate::Result<()> {
         return Ok(());
     }
     // Validate prompt scripts before joining the queue.
-    let _ = crate::generation::sequences(&args.pipeline.generate.prompts)?;
-    run_when_ready(args, argv)
+    let script = crate::generation::sequences(&args.pipeline.generate.prompts)?;
+    run_when_ready(args, script, argv)
 }
 
 /// Wait for the GPU, then run the requested pipeline and release its ticket.
-fn run_when_ready(args: crate::Args, argv: &[String]) -> crate::Result<()> {
+fn run_when_ready(args: crate::Args, script: Vec<crate::generation::Sequence>, argv: &[String]) -> crate::Result<()> {
     // Record the config path in the queue ticket.
     let config = argv.iter().position(|a| a == "--config").and_then(|i| argv.get(i + 1))
         .map(|c| crate::root().join(c));
@@ -327,11 +327,11 @@ fn run_when_ready(args: crate::Args, argv: &[String]) -> crate::Result<()> {
     let inherited = std::env::var(HELD).ok().filter(|id| held(&dir(), id, &system_processes()));
     if let Some(id) = &inherited {
         println!("[очередь] внутри задания {id}");
-        return crate::gpu(args);
+        return crate::gpu(args, script);
     }
     // Wait for the GPU, run, and record the result.
     let ticket = enter(argv, config.as_deref())?;
-    let result = crate::gpu(args);
+    let result = crate::gpu(args, script);
     ticket.finish(if result.is_ok() { 0 } else { 1 });
     result
 }

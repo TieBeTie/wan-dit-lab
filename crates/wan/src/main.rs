@@ -154,7 +154,7 @@ wan migrate [--check]");
     queue::run(&argv)
 }
 
-fn gpu(args: Args) -> Result<()> {
+fn gpu(args: Args, script: Vec<generation::Sequence>) -> Result<()> {
     #[cfg(not(feature = "fps"))]
     if args.command != "export" && args.pipeline.generate.debug.enabled() {
         return Err("this executable was built without diagnostics; use debug=false or rebuild with feature fps".into());
@@ -165,9 +165,9 @@ fn gpu(args: Args) -> Result<()> {
     #[cfg(feature = "fps")]
     if args.pipeline.generate.debug.enabled() {
         let metrics = telemetry::Metrics::spawn(&args.pipeline.generate.drain, &args.pipeline.generate.debug)?;
-        return execute(args, metrics);
+        return execute(args, script, metrics);
     }
-    execute(args, telemetry::Off)
+    execute(args, script, telemetry::Off)
 }
 
 /// Whether this run shows the window (see execute): a live run, not offline, bench, check or render.
@@ -176,9 +176,9 @@ fn windowed(args: &Args) -> bool {
         && !["check", "render", "bench"].contains(&args.command.as_str())
 }
 
-fn execute<M: telemetry::Probe>(args: Args, metrics: M) -> Result<()> {
+fn execute<M: telemetry::Probe>(args: Args, script: Vec<generation::Sequence>, metrics: M) -> Result<()> {
     if args.command == "run" && args.pipeline.generate.mode == config::Mode::Offline {
-        return offline::run(&args, load(&args)?, metrics);
+        return offline::run(&args, load(&args)?, script, metrics);
     }
     match args.command.as_str() {
         #[cfg(feature = "debug-tools")]
@@ -188,7 +188,7 @@ fn execute<M: telemetry::Probe>(args: Args, metrics: M) -> Result<()> {
         #[cfg(not(feature = "debug-tools"))]
         "check" | "render" => Err("check and render need wan-debug.exe".into()),
         "bench" => measure::bench(load(&args)?, args.pipeline.generate.prompts.initial().ok_or("bench needs an initial prompt")?, args.chunks, args.serial, metrics),
-        _ => window::run(args, load, metrics),
+        _ => window::run(args, load, script, metrics),
     }
 }
 
