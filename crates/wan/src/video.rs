@@ -377,23 +377,25 @@ impl Video {
 
     pub fn descent(&self) -> Option<&Descent> { self.descent.as_ref() }
 
-    /// debug kv_write on: every chunk compares a sample of each block's last-step keys and values with the pass at
-    /// t = 0. Reads the caches on the GPU, so only with the KV cache resident.
-    pub fn set_kv_write(&mut self, on: bool, probe: &[f64]) -> Result<()> {
+    /// Configure cache writes and the optional comparison of each block's keys and values.
+    pub fn set_kv_cache_write(&mut self, config: &crate::config::Generate) -> Result<()> {
+        let on = config.debug.includes(crate::config::DebugTool::KvWrite);
+        let probe = config.kv_probe.as_deref().unwrap_or(&[]);
         if on && !matches!(self.kv, Kv::Resident(_)) {
             return Err("debug kv_write needs the KV cache on the GPU (offloading.resources.kv_cache vram)".into());
         }
+        let probe_x = if on && !probe.is_empty() {
+            Some(DeviceBuffer::zeroed(self.m.latent.iter().product::<usize>() * 4, &self.compute)?)
+        } else {
+            None
+        };
         self.kv_write = on.then(|| crate::kvwrite::Report::new(self.m.blocks));
         self.kv_probe = if on { probe.to_vec() } else { Vec::new() };
-        if !self.kv_probe.is_empty() {
-            self.probe_x = Some(DeviceBuffer::zeroed(self.m.latent.iter().product::<usize>() * 4, &self.compute)?);
-        }
+        self.probe_x = probe_x;
+        self.cache_write = config.cache_write;
         Ok(())
     }
     pub fn kv_write(&self) -> Option<&crate::kvwrite::Report> { self.kv_write.as_ref() }
-
-    /// generate.cache_write of the run (set before the first chunk)
-    pub fn set_cache_write(&mut self, mode: crate::config::CacheWrite) { self.cache_write = mode; }
 
     fn read_chunk_kv(&self, at: usize) -> Result<Option<Vec<(Vec<u8>, Vec<f32>, Vec<u8>, Vec<f32>)>>> {
         let (Some(_), Kv::Resident(caches)) = (&self.kv_write, &self.kv) else { return Ok(None) };
