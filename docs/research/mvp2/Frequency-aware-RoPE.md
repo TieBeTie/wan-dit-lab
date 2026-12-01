@@ -6,19 +6,19 @@ Basis: [Lumina-Next, §2.2, Frequency-Aware Scaled RoPE](https://arxiv.org/html/
 
 For one spatial axis:
 
-$$
+```math
 \theta_j=10000^{-2j/D},\qquad
 j_* = \frac{D}{2}\log_{10000}\frac{L}{2\pi},\qquad
 \frac{2\pi}{\theta_{j_*}}=L.
-$$
+```
 
 Here D=42, j=0,...,20, L is the trained length of the axis **in tokens**, that is 22 for H and 40 for W. The index j_* is real; there is no need to round it.
 
 Constant profile:
 
-$$
+```math
 \theta'_j=\theta_j M^{\min(j/j_*,1)}.
-$$
+```
 
 For M<1 this is equivalent to changing the base with a lower bound given by the Position Interpolation result. For M>1 the opposite direction of the bound is used, an upper bound given by the PI result. **This transfer to the stretching of a reduced grid is our adaptation, not a regime verified in the paper.** The original max cannot be kept literally for M>1: then the change of the low frequencies would exceed the chosen M.
 

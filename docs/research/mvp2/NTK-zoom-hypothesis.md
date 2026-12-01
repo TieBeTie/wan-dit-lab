@@ -17,19 +17,19 @@ Results: `C:/Users/ramaf/Documents/Experiments/DIT/outputs/quality-search/ntk-sw
 
 On each spatial axis there are D=42 real channels, that is 21 pairs. For j=0,...,20:
 
-$$
+```math
 \theta_j=10000^{-2j/42},\qquad
 \theta'_j=\theta_j M^{j/20}
 =\theta_j\exp\!\left(\frac{j}{20}\ln M\right).
-$$
+```
 
 The multiplier grows linearly on a logarithmic scale, exponentially on an ordinary one. The high frequency j=0 does not change; the lowest one j=20 is multiplied by M. Thus the proposal to check an "exponential profile" is partly already implemented by the current NTK.
 
 Another family, if the result of the current series gives a reason for it:
 
-$$
+```math
 \theta'_j=\theta_j M^{(j/20)^p},\qquad p>0.
-$$
+```
 
 At p=1 this is the current NTK; at p>1 the change is more concentrated near the low frequencies; at 0<p<1 it affects the middle and high pairs earlier. This is our proposal of a parametrization, not an established result of a paper and not an existing config field. At the moment it is not implemented and not run.
 
@@ -37,9 +37,9 @@ At p=1 this is the current NTK; at p>1 the change is more concentrated near the 
 
 For fixed features q and k the dependence of a RoPE pair on the distance is determined by the phase theta_j·(p-q). For the replacement of frequencies to correspond exactly to one coordinate transformation p→a·p for all pairs and all distances, it is sufficient and, for all real distances, necessary that:
 
-$$
+```math
 \theta'_j=a\theta_j\quad\text{for all }j.
-$$
+```
 
 This is a uniform scaling of the phases. In NTK at M≠1 the multipliers of different pairs differ. Already j=0 requires a=1, and j=20 requires a=M. Therefore the current NTK is not an exact single scaling of the RoPE coordinates.
 
