@@ -9,78 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use live_protocol::Cut;
 
-use crate::prompts::{Inbox, Prompt};
-use crate::video::{Result, Video};
+use crate::live::{generate, Status};
+use crate::prompts::Inbox;
+use crate::video::Result;
 use crate::Args;
 
 /// Escape does not close the window (it closed it by accident); the cross of the bar does, and stop_live.ps1.
 const TITLE: &str = "live video";
 const BOX: f32 = 44.0; // pixels of the prompt box below the video
-
-#[derive(Default)]
-struct Status {
-    prompt: String,
-    /// seconds of the last chunk, generated and decoded
-    chunk_s: Option<f64>,
-    frames_per_chunk: usize,
-    error: Option<String>,
-    closed: bool,
-}
-
-/// Both scripted playback and interactive prompts use the common generator.
-fn generate<M: crate::telemetry::Probe>(args: Args, inbox: Inbox, frames: std::sync::mpsc::SyncSender<Vec<u8>>,
-            status: Arc<Mutex<Status>>, repaint: egui::Context, script: Vec<crate::generation::Sequence>,
-            metrics: M) -> Result<()> {
-    let runtime = crate::pipeline::prepare_runtime(&args)?;
-    let mut generator = crate::generation::Generator::new(runtime)?.observe(metrics);
-    crate::stage::enter(crate::stage::Step::FirstChunk);
-    let mut started = Instant::now();
-    let mut emit = |chunk: Vec<Vec<u8>>, _: &Video, prompt: &str| -> Result<()> {
-        if chunk.is_empty() { return Ok(()); }
-        let seconds = started.elapsed().as_secs_f64();
-        started = Instant::now();
-        {
-            let mut state = status.lock().unwrap();
-            state.prompt = prompt.into(); state.chunk_s = Some(seconds);
-            state.frames_per_chunk = chunk.len();
-        }
-        send(&frames, chunk)?;
-        repaint.request_repaint();
-        Ok(())
-    };
-    if !script.is_empty() {
-        for (_, steps) in script { generator.script(&steps, &mut emit)?; }
-        return generator.finish_metrics();
-    }
-    let Some(first) = first_prompt(&args, &inbox, &status) else { return generator.finish_metrics() };
-    match generator.interactive(first, &inbox, None, &mut emit) {
-        Ok(_) => generator.finish_metrics(),
-        Err(e) if e.is::<std::sync::mpsc::SendError<Vec<u8>>>() => generator.finish_metrics(),
-        Err(e) => Err(e),
-    }
-}
-
-/// Use the configured prompt, or wait for one while the window stays open.
-fn first_prompt(args: &Args, inbox: &Inbox, status: &Mutex<Status>) -> Option<Prompt> {
-    if let Some(text) = args.pipeline.generate.prompts.initial() {
-        return Some(Prompt { cut: Cut::Same, text: text.into() });
-    }
-    crate::stage::detail("waiting for a prompt");
-    loop {
-        if status.lock().unwrap().closed { return None; }
-        if let Some(prompt) = inbox.take() { return Some(prompt); }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn send(frames: &std::sync::mpsc::SyncSender<Vec<u8>>, chunk: Vec<Vec<u8>>) -> Result<()> {
-    for frame in chunk {
-        frames.send(frame)?;
-    }
-    Ok(())
-}
 
 struct App {
     frames: Receiver<Vec<u8>>,
@@ -316,49 +253,5 @@ mod tests {
         assert_eq!(image.pixels, egui::ColorImage::from_rgb(size, &rgb).pixels);
         println!("20 frames {}x{}: built {built:?}, refilled {refilled:?}", size[0], size[1]);
         assert!(refilled < built, "refilled {refilled:?}, built {built:?}");
-    }
-
-    /// A prompt changed while the video runs: T5 reads and computes beside the video, which goes on with the prompt it
-    /// has, so that no chunk after the change takes more than a third longer than the chunks before it.
-    /// Needs the GPU and artifacts/live/512x928: cargo test -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn the_video_goes_on_while_a_prompt_is_encoded() {
-        let mut args = crate::defaults(&crate::root().join("configs").join("mvp1.json"));
-        args.pipeline.export.output = "artifacts/live/512x928".into();
-        let inbox = Inbox::default();
-        let (tx, rx) = sync_channel(1 << 16); // the test takes every frame at once: nothing waits for it
-        let status = Arc::new(Mutex::new(Status::default()));
-        let generating = {
-            let inbox = inbox.clone();
-            std::thread::spawn(move || generate(args, inbox, tx, status, egui::Context::default(), Vec::new(), crate::telemetry::Off))
-        };
-        // a chunk's frames come together; a chunk begins where a frame comes 0.3 s or more after the one before
-        let mut chunks: Vec<Instant> = Vec::new();
-        let mut last = Instant::now();
-        let (before, after) = (8, 6);
-        let mut changed = None;
-        while chunks.len() < before + after {
-            rx.recv().expect("the video stopped");
-            let now = Instant::now();
-            if chunks.is_empty() || now - last > Duration::from_millis(300) {
-                chunks.push(now);
-                if chunks.len() == before {
-                    inbox.put(&live_protocol::line(Cut::Same, "A red fox walks through a snowy forest at dusk"));
-                    changed = Some(chunks.len());
-                }
-            }
-            last = now;
-        }
-        drop(rx);
-        let _ = generating.join();
-        let gaps: Vec<f64> = chunks.windows(2).map(|w| (w[1] - w[0]).as_secs_f64()).collect();
-        let changed = changed.unwrap() - 1; // the gap from the chunk the prompt came in on
-        let mut steady = gaps[3..changed].to_vec(); // the cache full and calibrated from the fourth chunk on
-        steady.sort_by(f64::total_cmp);
-        let typical = steady[steady.len() / 2];
-        let worst = gaps[changed..].iter().cloned().fold(0.0, f64::max);
-        println!("chunks every {typical:.2} s before the prompt, at most {worst:.2} s after it: {gaps:.2?}");
-        assert!(worst < 1.33 * typical, "the video stood {:.2} s for the prompt", worst - typical);
     }
 }

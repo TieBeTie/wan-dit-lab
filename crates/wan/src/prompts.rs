@@ -35,6 +35,24 @@ impl Inbox {
         self.0.lock().unwrap().take()
     }
 
+    /// Waits for a prompt, and gives up (None) as soon as `stop` says so.
+    pub fn wait_until(&self, stop: impl Fn() -> bool) -> Option<Prompt> {
+        loop {
+            if stop() { return None; }
+            if let Some(prompt) = self.take() { return Some(prompt); }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The first prompt of a run: the configured `initial` one (as a `cut`), or the first to arrive; None when
+    /// `stop` says so before one does.
+    pub fn first(&self, initial: Option<&str>, cut: Cut, stop: impl Fn() -> bool) -> Option<Prompt> {
+        match initial {
+            Some(text) => Some(Prompt { cut, text: text.into() }),
+            None => self.wait_until(stop),
+        }
+    }
+
     /// Takes the lines of every connection to `port` into the inbox, in a thread of its own.
     pub fn listen(&self, port: u16) -> std::io::Result<()> {
         let server = TcpListener::bind(("127.0.0.1", port))?;
@@ -94,6 +112,18 @@ pub struct Step {
     pub cut: Cut,
     pub text: String,
     pub chunks: usize,
+}
+
+impl Step {
+    /// A prompt held for `chunks` chunks.
+    pub fn of(prompt: Prompt, chunks: usize) -> Step {
+        Step { cut: prompt.cut, text: prompt.text, chunks }
+    }
+
+    /// The prompt this step begins with.
+    pub fn prompt(&self) -> Prompt {
+        Prompt { cut: self.cut, text: self.text.clone() }
+    }
 }
 
 /// The steps of `chain`, each prompt written out whole; `chunks` a prompt by default, `root` the repository.

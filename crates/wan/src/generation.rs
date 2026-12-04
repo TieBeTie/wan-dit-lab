@@ -9,6 +9,14 @@ use crate::video::{Result, Video};
 
 pub type Sequence = (String, Vec<Step>);
 
+/// Where the frames of a generator go: the window of live.rs, a file of offline.rs. A closure is one too.
+pub trait Output {
+    fn put(&mut self, frames: Vec<Vec<u8>>, video: &Video, prompt: &str) -> Result<()>;
+}
+impl<F: FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>> Output for F {
+    fn put(&mut self, frames: Vec<Vec<u8>>, video: &Video, prompt: &str) -> Result<()> { self(frames, video, prompt) }
+}
+
 pub fn sequences(source: &PromptSource) -> Result<Vec<Sequence>> {
     let PromptSource::Script { file, chains } = source else { return Ok(Vec::new()) };
     let pool: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(crate::root().join(file))?)?;
@@ -46,6 +54,10 @@ impl Generator {
     pub fn new((video, t5, embeddings): (Video, T5, DeviceBuffer)) -> Result<Self> {
         Ok(Self { video, encoder: Encoder::spawn(t5, embeddings)?, active: None, revision: 0, pending: false, metrics: crate::telemetry::Off })
     }
+    /// The generator of a run, window or file: the packages prepared and loaded, `metrics` watching it.
+    pub fn start<N: crate::telemetry::Probe>(args: &crate::Args, metrics: N) -> Result<Generator<N>> {
+        Ok(Self::new(crate::pipeline::prepare_runtime(args)?)?.observe(metrics))
+    }
 }
 impl<M: crate::telemetry::Probe> Generator<M> {
     pub fn observe<N: crate::telemetry::Probe>(self, metrics: N) -> Generator<N> {
@@ -72,11 +84,11 @@ impl<M: crate::telemetry::Probe> Generator<M> {
         }
         Ok(drained)
     }
-    /// Queue compute behind the previous decode before waiting for its pixels.
-    pub fn advance(&mut self) -> Result<Vec<Vec<u8>>> {
-        self.advance_timed::<false>()
+    /// The next chunk: its compute is queued behind the previous decode before waiting for that one's pixels, which are returned.
+    pub fn next_chunk(&mut self) -> Result<Vec<Vec<u8>>> {
+        self.next_chunk_timed::<false>()
     }
-    pub fn advance_timed<const TIMED: bool>(&mut self) -> Result<Vec<Vec<u8>>> {
+    pub fn next_chunk_timed<const TIMED: bool>(&mut self) -> Result<Vec<Vec<u8>>> {
         if self.active.is_none() { return Err("generation needs a first prompt".into()); }
         let x0 = if self.metrics.transfers() { self.video.next_chunk_timed::<true>(None)? }
                  else { self.video.next_chunk_timed::<TIMED>(None)? };
@@ -98,19 +110,19 @@ impl<M: crate::telemetry::Probe> Generator<M> {
     /// With a chunk limit, finish the video and return the prompts actually used.
     pub fn interactive(
         &mut self, first: Prompt, inbox: &Inbox, mut remaining: Option<usize>,
-        mut emit: impl FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>,
+        emit: &mut impl Output,
     ) -> Result<Vec<Step>> {
         self.request(first)?;
         let frames = self.poll(true)?;
-        self.emit_ready(frames, &mut emit)?;
+        self.emit_ready(frames, emit)?;
         let mut steps: Vec<Step> = Vec::new();
         let mut revision = 0;
         while remaining != Some(0) {
             if let Some(prompt) = inbox.take() { self.request(prompt)?; }
             let frames = self.poll(false)?;
-            self.emit_ready(frames, &mut emit)?;
-            let frames = self.advance()?;
-            self.emit_ready(frames, &mut emit)?;
+            self.emit_ready(frames, emit)?;
+            let frames = self.next_chunk()?;
+            self.emit_ready(frames, emit)?;
             if let Some(left) = &mut remaining {
                 if revision != self.revision {
                     let prompt = self.active.as_ref().ok_or("generation needs a first prompt")?;
@@ -122,31 +134,30 @@ impl<M: crate::telemetry::Probe> Generator<M> {
             }
         }
         let frames = self.flush()?;
-        self.emit_ready(frames, &mut emit)?;
+        self.emit_ready(frames, emit)?;
         Ok(steps)
     }
 
-    fn emit_ready(
-        &self, frames: Vec<Vec<u8>>, emit: &mut impl FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>,
-    ) -> Result<()> {
+    /// The frames of a chunk, if there are any, to the output with the prompt the video is on.
+    fn emit_ready(&self, frames: Vec<Vec<u8>>, emit: &mut impl Output) -> Result<()> {
         if frames.is_empty() { return Ok(()); }
         let prompt = self.active.as_ref().ok_or("generation needs a first prompt")?;
-        emit(frames, &self.video, &prompt.text)
+        emit.put(frames, &self.video, &prompt.text)
     }
 
     /// Exactly the scripted number of chunks. The final queued decode is emitted once.
-    pub fn script(&mut self, steps: &[Step], mut emit: impl FnMut(Vec<Vec<u8>>, &Video, &str) -> Result<()>) -> Result<()> {
+    pub fn script(&mut self, steps: &[Step], emit: &mut impl Output) -> Result<()> {
         for step in steps {
             self.request(Prompt { cut: step.cut, text: step.text.clone() })?;
             let frames = self.poll(true)?;
-            if !frames.is_empty() { emit(frames, &self.video, &step.text)?; }
+            self.emit_ready(frames, emit)?;
             for _ in 0..step.chunks {
-                let frames = self.advance()?;
-                if !frames.is_empty() { emit(frames, &self.video, &step.text)?; }
+                let frames = self.next_chunk()?;
+                self.emit_ready(frames, emit)?;
             }
         }
         let frames = self.flush()?;
-        if !frames.is_empty() { emit(frames, &self.video, &self.active.as_ref().unwrap().text)?; }
+        self.emit_ready(frames, emit)?;
         Ok(())
     }
 }
@@ -207,10 +218,10 @@ mod tests {
         let args = crate::defaults(&crate::root().join("configs/mvp1.json"));
         let observed = Arc::new(AtomicUsize::new(0));
         let mut generator = Generator::new(crate::runtime::load(&args).unwrap()).unwrap().observe(Count(observed.clone()));
-        assert!(generator.advance().is_err(), "a hidden initial prompt was used");
+        assert!(generator.next_chunk().is_err(), "a hidden initial prompt was used");
         let step = |cut| Step { cut, text: "A lone oak tree on a grassy hill sways in the wind".into(), chunks: 1 };
         let (mut frames, mut batches) = (0, 0);
-        generator.script(&[step(Cut::New), step(Cut::Same)], |chunk, video, _| {
+        generator.script(&[step(Cut::New), step(Cut::Same)], &mut |chunk: Vec<Vec<u8>>, video: &Video, _: &str| {
             assert!(chunk.iter().all(|f| f.len() == video.m.height * video.m.width * 3));
             frames += chunk.len(); batches += 1; Ok(())
         }).unwrap();
@@ -223,7 +234,7 @@ mod tests {
         let first = step(Cut::New);
         let actual = generator.interactive(
             Prompt { cut: first.cut, text: first.text.clone() }, &Inbox::default(), Some(1),
-            |chunk, _, text| { assert_eq!(text, first.text); next_frames += chunk.len(); Ok(()) },
+            &mut |chunk: Vec<Vec<u8>>, _: &Video, text: &str| { assert_eq!(text, first.text); next_frames += chunk.len(); Ok(()) },
         ).unwrap();
         assert_eq!((actual.len(), actual[0].cut, actual[0].chunks), (1, Cut::New, 1));
         assert_eq!(next_frames, 29, "new video inherited decoder state");

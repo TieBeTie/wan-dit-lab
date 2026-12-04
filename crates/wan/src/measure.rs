@@ -222,9 +222,9 @@ pub fn bench<M: crate::telemetry::Probe>(loaded: (Video, T5, DeviceBuffer), prom
     println!("T5 and cross-attention: {:.2} s", start.elapsed().as_secs_f64());
     let mut times = Vec::new();
     let mut start = Instant::now();
-    if !serial { generator.advance()?; }
+    if !serial { generator.next_chunk()?; }
     for i in 0..chunks {
-        let mut frames = generator.advance()?;
+        let mut frames = generator.next_chunk()?;
         if serial { frames.extend(generator.flush()?); }
         let seconds = start.elapsed().as_secs_f64();
         start = Instant::now();
