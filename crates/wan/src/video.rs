@@ -179,7 +179,7 @@ impl Video {
     /// reused with calibration=if_needed; calibration=always measures again.
     pub fn load(directory: &Path, mut m: Manifest, runtime: Runtime, seed: u64, offloading: &Offloading)
         -> Result<Video> {
-        let key = Placement::key(offloading, &std::fs::read_to_string(directory.join("mvp1.json"))?);
+        let key = Placement::key(offloading, &std::fs::read_to_string(directory.join(crate::manifest::MANIFEST))?);
         let calibrates = offloading.enabled && offloading.calibration != crate::config::CalibrationPolicy::Disabled;
         let kept = if calibrates && offloading.calibration == crate::config::CalibrationPolicy::IfNeeded { Placement::read(directory, &key) } else { None };
         let (mut weights, mut kv_tier) = match &kept {
@@ -1051,6 +1051,7 @@ mod pass_plan_tests {
 mod tests {
     use super::*;
 
+    const ATOMIC_LIVE_PACK: &str = "artifacts/live/512x928-sage-cross";
 
     /// The video of the packages of 512x928, the operators and LibTorch loaded once per test.
     fn video(offloading: &Offloading) -> Video {
@@ -1060,7 +1061,7 @@ mod tests {
         // the primary context lives as long as the test process (a Gpu dropped would release it)
         static GPU: std::sync::OnceLock<crate::gpu::Gpu> = std::sync::OnceLock::new();
         GPU.get_or_init(|| crate::gpu::Gpu::new().unwrap()).bind().unwrap();
-        let directory = crate::root().join("artifacts").join("live").join("512x928");
+        let directory = crate::root().join(ATOMIC_LIVE_PACK);
         let m = Manifest::read(&directory).unwrap();
         let mut v = Video::load(&directory, m, runtime, 0, offloading).unwrap();
         // a prompt of zeros: what is compared is the cache, not the text
@@ -1101,7 +1102,7 @@ mod tests {
     /// The text package is used only when a prompt is set: between prompts its weights are off the GPU, and with
     /// them back from the disk it gives the text embedding it gave, bit for bit (the cross-attention keys after it
     /// differ in about one byte in a million between any two runs: the W4A4 GEMM is not deterministic).
-    /// Needs the GPU and artifacts/live/512x928: cargo test -- --ignored
+    /// Needs the GPU and the atomic 512x928 Live pack: cargo test -- --ignored
     #[test]
     #[ignore]
     fn the_text_package_is_off_the_gpu_between_prompts() {
@@ -1127,7 +1128,7 @@ mod tests {
     /// are to each other (the pipeline is not deterministic: Sage sums with atomics, and INT4 rounding amplifies the
     /// last bits, so two identical runs part by about half of the latents' norm), through the fill of the ring and
     /// its first evictions (6 chunks); and of the cache only two slots stay on the GPU. Needs the GPU and
-    /// artifacts/live/512x928: cargo test -- --ignored
+    /// the atomic 512x928 Live pack: cargo test -- --ignored
     #[test]
     #[ignore]
     fn the_kv_cache_in_ram_gives_the_chunks_of_the_cache_on_the_gpu() {
@@ -1150,7 +1151,7 @@ mod tests {
             noises += noise;
         }
         assert!(errors <= 1.5 * noises, "offloaded {errors:.3} against two resident runs {noises:.3}");
-        let m = Manifest::read(&crate::root().join("artifacts").join("live").join("512x928")).unwrap();
+        let m = Manifest::read(&crate::root().join(ATOMIC_LIVE_PACK)).unwrap();
         let one = cache_format(&m).bytes(m.max_tokens + m.chunk_tokens, m.heads, m.head_dim);
         println!("KV cache on the GPU: {resident_bytes} resident, {offloaded_bytes} offloaded");
         assert_eq!(resident_bytes, m.blocks * one);

@@ -3,6 +3,15 @@
 //! [2, rows, 2 * pairs]: cos then sin, row = position along the side, the height pairs then the width pairs.
 
 use crate::config::{Rope, RopeM, SweepPoint};
+use crate::video::Video;
+
+/// Builds the table for the loaded video's size and uploads it. Packages that hold the table as a constant
+/// (`hw_rows == 0`) are left unchanged.
+pub fn apply(video: &mut Video, rope: &Rope) -> crate::Result<()> {
+    if video.m.hw_rows == 0 { return Ok(()); }
+    let table = hw_table(rope, (video.m.height, video.m.width), video.m.head_dim, video.m.hw_rows)?;
+    video.set_hw_rope(&table)
+}
 
 /// The table for a video of `size` (height, width in pixels), `head_dim` of attention, `rows` positions.
 pub fn hw_table(rope: &Rope, size: (usize, usize), head_dim: usize, rows: usize) -> Result<Vec<f32>, String> {
