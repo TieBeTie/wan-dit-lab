@@ -198,9 +198,53 @@ fn bytes_mut<T>(values: &mut [T]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, std::mem::size_of_val(values)) }
 }
 
+/// T5 over the packages for a loaded `video`, and the buffer its embeddings go to. The same for the window and the
+/// offline mode: the caller loads it once and hands it on.
+pub fn load_for(args: &crate::Args, video: &crate::video::Video, runtime: &Runtime, gpu: &crate::gpu::Gpu)
+    -> Result<(T5, DeviceBuffer)> {
+    crate::stage::enter(crate::stage::Step::T5);
+    let spec = video.m.t5.clone().ok_or("mvp1.json has no T5: export it with export_live.py")?;
+    let mut t5_weights = args.pipeline.generate.offloading.t5.clone();
+    if t5_weights.resident.as_deref() == Some("auto") {
+        if video.m.generation_workspace_bytes == 0 {
+            return Err("auto T5 residency requires measured generation workspace; re-export packages".into());
+        }
+        let (free, total) = gpu.memory()?;
+        let reserve = args.pipeline.generate.offloading.memory_reserve(total as usize, spec.activation_bytes, spec.row_bytes)?;
+        let budget = resident_budget(free as usize, reserve, video.m.generation_workspace_bytes, video.gpu_claim_bytes());
+        t5_weights.resident_gib = budget as f64 / (1u64 << 30) as f64;
+        println!("auto T5: measured activations {:.0} MiB, resident budget {:.0} MiB",
+                 spec.activation_bytes as f64 / 1048576.0, budget as f64 / 1048576.0);
+    }
+    let mut t5 = T5::load(&spec, video.m.text_len, video.m.text_dim, runtime, &args.packages(), &video.compute,
+                      &t5_weights)?;
+    let (_, total) = gpu.memory()?;
+    let off = &args.pipeline.generate.offloading;
+    let reserve = off.margin_bytes(total as usize) + off.activation_bytes(spec.activation_bytes)? + video.m.generation_workspace_bytes;
+    let key = crate::config::Placement::key(off, &std::fs::read_to_string(args.packages().join(crate::manifest::MANIFEST))?);
+    t5.configure_prefetch(off, reserve, &args.packages(), key, video.t5_slot_depth.clone(), &video.compute)?;
+    let embeddings = DeviceBuffer::new(video.m.text_len * video.m.text_dim * 4)?;
+    Ok((t5, embeddings))
+}
+
+/// GPU bytes T5's resident rows may take: what is free beyond the reserve, the model's workspace and what the
+/// calibration may still put on the GPU for the model (T5 runs once per prompt, the model every chunk).
+fn resident_budget(free: usize, reserve: usize, workspace: usize, model_claim: usize) -> usize {
+    free.saturating_sub(reserve + workspace + model_claim)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t5_gets_only_what_the_dit_will_not_take() {
+        const G: usize = 1 << 30;
+        // 6 GiB free, 1.5 reserve, 1 workspace: without a DiT claim T5 took 3.5 GiB and pushed weights and KV out
+        assert_eq!(resident_budget(6 * G, 3 * G / 2, G, 0), 7 * G / 2);
+        assert_eq!(resident_budget(6 * G, 3 * G / 2, G, 3 * G), G / 2);
+        assert_eq!(resident_budget(6 * G, 3 * G / 2, G, 5 * G), 0);
+    }
 
     /// T5 through the streamed rows gives the embeddings of FastTextEncoder as before (2-3%, the same prompts as the
     /// reference of live check), twice the same, and between prompts only the rows of its budget stay on the GPU.

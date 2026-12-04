@@ -13,6 +13,17 @@ pub type Result<T> = std::result::Result<T, DriverError>;
 
 pub const DEVICE: i32 = 0;
 
+/// LibTorch with the operators live::* (built into ops/build), then the GPU's context bound to this thread.
+pub fn load() -> crate::video::Result<(aoti::Runtime, Gpu)> {
+    let operators: Vec<std::path::PathBuf> = ["live_w4a4", "live_sage"].iter()
+        .map(|n| crate::root().join("ops").join("build").join(format!("{n}.dll"))).collect();
+    crate::stage::enter(crate::stage::Step::Runtime);
+    let runtime = aoti::Runtime::load(&aoti::Runtime::default_torch_lib(), &operators)?;
+    let gpu = Gpu::new()?;
+    gpu.bind()?;
+    Ok((runtime, gpu))
+}
+
 /// The primary context of the GPU, current on the calling thread after `bind`.
 #[derive(Clone)]
 pub struct Gpu(Arc<CudaContext>);
