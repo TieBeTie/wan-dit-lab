@@ -19,8 +19,10 @@
 
 mod cache;
 mod budget;
+mod clock;
 mod kv_disk;
 mod kvwrite;
+mod live;
 mod config;
 mod contract;
 mod descent;
@@ -31,6 +33,7 @@ mod gpu;
 mod manifest;
 mod measure;
 mod migrate;
+mod mp4;
 mod offline;
 mod packages;
 mod pipeline;
@@ -39,6 +42,7 @@ mod generation;
 mod telemetry;
 mod prompts;
 mod queue;
+mod record;
 mod search;
 mod rope;
 mod rows;
@@ -54,9 +58,7 @@ use std::path::{Path, PathBuf};
 
 use live_protocol::Cut;
 
-use crate::gpu::DeviceBuffer;
 use crate::prompts::Prompt;
-use crate::t5::T5;
 use crate::video::{Result, Video};
 
 /// Command-line controls only. Model and generation settings live once, in the parsed pipeline.
@@ -200,7 +202,7 @@ fn execute<M: telemetry::Probe>(
 ) -> Result<()> {
     match mode {
         RunMode::Live => window::run(args, script, metrics),
-        RunMode::Offline => offline::run(&args, pipeline::prepare_runtime(&args)?, script, metrics),
+        RunMode::Offline => offline::run(&args, script, metrics),
         #[cfg(feature = "debug-tools")]
         RunMode::Check => measure::check(&args.reference, pipeline::prepare_runtime(&args)?),
         #[cfg(feature = "debug-tools")]

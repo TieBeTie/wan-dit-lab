@@ -14,196 +14,175 @@ use live_protocol::Cut;
 use serde_json::Value;
 
 use crate::prompts::Step;
+use crate::record::write_run;
 #[cfg(test)]
 use crate::prompts::chain_steps;
 
-fn cut_name(cut: Cut) -> &'static str {
-    match cut { Cut::New => "new", Cut::Same => "same", Cut::Scene => "scene" }
-}
-
-/// run.json of a run: `config` the text of its configuration file, `args` its command line, `packages` the manifest
-/// of the packages, `calibration` the placement kept beside them, and each chain's steps with the second they begin
-/// (a chunk is `frames_per_chunk` frames at `fps`).
-pub fn snapshot(config: &str, args: &[String], packages: &str, calibration: Option<&str>,
-                chains: &[(String, Vec<Step>)], fps: f64, frames_per_chunk: usize, decoder_trim: usize) -> Value {
-    let parse = |t: &str| serde_json::from_str::<Value>(t).unwrap_or(Value::String(t.into()));
-    let chains: serde_json::Map<String, Value> = chains.iter().map(|(id, steps)| {
-        let mut frames = 0;
-        let steps: Vec<Value> = steps.iter().enumerate().map(|(i, s)| {
-            let begins = frames as f64 / fps;
-            let made = s.chunks * frames_per_chunk;
-            frames += made - if i == 0 || s.cut == Cut::New { decoder_trim.min(made) } else { 0 };
-            serde_json::json!({"cut": cut_name(s.cut), "text": s.text, "chunks": s.chunks, "begins_s": begins})
-        }).collect();
-        (id.clone(), Value::Array(steps))
-    }).collect();
-    serde_json::json!({"config": parse(config), "args": args, "packages": parse(packages),
-                       "calibration": calibration.map(parse), "chains": chains})
-}
-
-/// The command line of ffmpeg that takes raw RGB frames of `height` x `width` on its input into an H.264 mp4.
-pub fn ffmpeg_args(height: usize, width: usize, fps: f64, out: &Path) -> Vec<String> {
-    let mut a: Vec<String> = ["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24"].map(String::from).into();
-    a.extend(["-s".into(), format!("{width}x{height}"), "-r".into(), format!("{fps}"), "-i".into(), "-".into()]);
-    a.extend(["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"].map(String::from));
-    a.push(out.display().to_string());
-    a
-}
-
 /// Today's date and time in UTC as yyyy-mm-dd_hhmm, the name of a run's folder.
 fn stamp() -> String {
-    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let (days, rest) = (s.div_euclid(86400), s.rem_euclid(86400));
-    // days to a civil date (Howard Hinnant's algorithm)
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}_{:02}{:02}", rest / 3600, rest % 3600 / 60)
+    let t = crate::clock::Utc::now();
+    format!("{:04}-{:02}-{:02}_{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute)
+}
+
+/// A new folder for one run: `directory` of the offline config ("outputs/..." goes under
+/// ~/Documents/Experiments/DIT, anything else is relative to the repository), then <time>-<process>.
+fn run_folder(directory: &Path) -> crate::Result<std::path::PathBuf> {
+    let home = std::path::PathBuf::from(std::env::var("USERPROFILE")?);
+    let base = if let Ok(relative) = directory.strip_prefix("outputs") {
+        home.join("Documents/Experiments/DIT/outputs").join(relative)
+    } else { crate::root().join(directory) };
+    let out = base.join(format!("{}-{}", stamp(), std::process::id()));
+    std::fs::create_dir_all(&out)?;
+    Ok(out)
+}
+
+/// The first prompt of an interactive run: the configured one, or the first to arrive.
+fn first_prompt(args: &crate::Args, inbox: &crate::prompts::Inbox) -> crate::Result<crate::Prompt> {
+    inbox.listen(live_protocol::PORT)?;
+    Ok(inbox.first(args.pipeline.generate.prompts.initial(), Cut::New, || false).expect("never stops"))
+}
+
+/// The folder of one point of generate.rope_sweep: its table set into the packages, the seed again, its name.
+fn sweep_folder(args: &crate::Args, video: &mut crate::Video, m: crate::config::SweepPoint, out: &Path)
+                -> crate::Result<std::path::PathBuf> {
+    let rope = crate::rope::with_point(&args.pipeline.export.rope, m);
+    if video.m.hw_rows == 0 { return Err("generate.rope_sweep: these packages hold the RoPE table as a constant, export them again".into()); }
+    crate::rope::apply(video, &rope)?;
+    video.reseed(args.pipeline.generate.seed);
+    let dir = out.join(crate::rope::point_tag(m));
+    std::fs::create_dir_all(&dir)?;
+    println!("[rope sweep] M height {} width {} mix {:?}", m.height, m.width, rope.ntk_pi_mix);
+    Ok(dir)
+}
+
+/// The output of offline: the frames into one mp4, and into `keep` when it is given.
+struct Mp4Output<'a> {
+    file: &'a mut crate::mp4::Mp4,
+    keep: Option<&'a mut Vec<Vec<u8>>>,
+}
+
+impl crate::generation::Output for Mp4Output<'_> {
+    fn put(&mut self, frames: Vec<Vec<u8>>, _: &crate::Video, _: &str) -> crate::Result<()> {
+        for frame in frames {
+            self.file.write(&frame)?;
+            if let Some(kept) = self.keep.as_mut() { kept.push(frame); }
+        }
+        Ok(())
+    }
+}
+
+/// One chain into `file`: by the script, or (with the inbox and the chunks of a step) interactively. Gives the steps
+/// actually made when they can differ from `steps`, and keeps the frames in `keep` when it is given.
+fn make_chain<M: crate::telemetry::Probe>(generator: &mut crate::generation::Generator<M>, id: &str, steps: &[Step],
+                                         mut file: crate::mp4::Mp4, interactive: Option<(&crate::prompts::Inbox, usize)>,
+                                         mut keep: Option<&mut Vec<Vec<u8>>>) -> crate::Result<Option<Vec<Step>>> {
+    let mut output = Mp4Output { file: &mut file, keep: keep.take() };
+    let result = match interactive {
+        Some((inbox, chunks)) => generator.interactive(steps[0].prompt(), inbox, Some(chunks), &mut output).map(Some),
+        None => generator.script(steps, &mut output).map(|()| None),
+    };
+    match result {
+        Ok(made) => if file.finish()? { Ok(made) } else { Err(format!("ffmpeg failed on {id}").into()) },
+        Err(e) => { file.abort(); Err(e) }
+    }
+}
+
+/// Every point of generate.rope_sweep (the packages loaded once, rope.rs), or the one point without a sweep.
+fn sweep_points(g: &crate::config::Generate) -> Vec<Option<crate::config::SweepPoint>> {
+    match &g.rope_sweep {
+        Some(points) => points.iter().copied().map(Some).collect(),
+        None => vec![None],
+    }
+}
+
+/// One offline run: its folder, its generator and what the run.json needs of the video.
+struct Offline<'a, M: crate::telemetry::Probe> {
+    args: &'a crate::Args,
+    out: std::path::PathBuf,
+    generator: crate::generation::Generator<M>,
+    argv: Vec<String>,
+}
+
+impl<'a, M: crate::telemetry::Probe> Offline<'a, M> {
+    /// The folder, the generator, and the plan written before anything is made.
+    fn prepare(args: &'a crate::Args, metrics: M, plan: &[crate::generation::Sequence]) -> crate::Result<Self> {
+        let output = args.pipeline.generate.output.as_ref().ok_or("offline output is required")?;
+        let out = run_folder(&output.directory)?;
+        let generator = crate::generation::Generator::start(args, metrics)?;
+        let run = Offline { args, out, generator, argv: std::env::args().collect() };
+        run.record(plan)?;
+        Ok(run)
+    }
+
+    /// run.json with `chains`: the plan before the run, the steps really made after it.
+    fn record(&self, chains: &[crate::generation::Sequence]) -> crate::Result<()> {
+        let m = &self.generator.video.m;
+        write_run(self.args, &self.argv, &self.out, chains, m.fps, m.chunk * 4, m.decoder_trim)
+    }
+
+    /// Whether the descent's metrics want the frames of the first chain to compare with the reference's.
+    fn measuring(&self) -> bool {
+        self.generator.video.descent().is_some_and(|d| d.measures())
+    }
+
+    /// Every chain, once per point of the sweep. Gives the steps really made (of the first point) and, when
+    /// measuring, the frames of the first chain.
+    fn make_chains(&mut self, chains: &[crate::generation::Sequence], inbox: Option<&crate::prompts::Inbox>)
+                   -> crate::Result<(Vec<crate::generation::Sequence>, Vec<Vec<u8>>)> {
+        let (args, measuring) = (self.args, self.measuring());
+        let (h, w, fps) = (self.generator.video.m.height, self.generator.video.m.width, self.generator.video.m.fps);
+        let crf = args.pipeline.generate.output.as_ref().ok_or("offline output is required")?.crf;
+        let (mut actual, mut captured) = (Vec::new(), Vec::new());
+        for (point_index, point) in sweep_points(&args.pipeline.generate).iter().enumerate() {
+            let folder = match point {
+                Some(m) => sweep_folder(args, &mut self.generator.video, *m, &self.out)?,
+                None => self.out.clone(),
+            };
+            for (index, (id, steps)) in chains.iter().enumerate() {
+                let path = folder.join(format!("{id}.mp4"));
+                let file = crate::mp4::Mp4::create(h, w, fps, crf, &path)?;
+                let keep = if measuring && index == 0 && point_index == 0 { Some(&mut captured) } else { None };
+                let made = make_chain(&mut self.generator, id, steps, file, inbox.map(|i| (i, args.chunks)), keep)?;
+                if point_index == 0 { actual.push((id.clone(), made.unwrap_or_else(|| steps.clone()))); }
+                println!("{}", path.display());
+            }
+        }
+        Ok((actual, captured))
+    }
+
+    /// kv_write.json and, when the run was measured for the descent, descent.json beside the videos.
+    fn write_reports(&self, first_chain: &str, captured: &[Vec<u8>]) -> crate::Result<()> {
+        let g = &self.args.pipeline.generate;
+        if let Some(report) = self.generator.video.kv_write() {
+            std::fs::write(self.out.join("kv_write.json"), serde_json::to_vec_pretty(&report.json())?)?;
+        }
+        if let Some(descent) = self.generator.video.descent().filter(|d| d.measures()) {
+            let size = (self.generator.video.m.height, self.generator.video.m.width);
+            crate::descent::write(&self.out, descent, g.descent.as_ref().and_then(|d| d.reference.as_deref()),
+                                  first_chain, size, captured)?;
+        }
+        Ok(())
+    }
 }
 
 /// The chains `ids` of configs/prompts/demo_chains.json (all of them when empty) into
 /// ~/Documents/Experiments/DIT/outputs/demo_chains/<time>/<id>.mp4, with run.json beside them.
-pub fn run<M: crate::telemetry::Probe>(args: &crate::Args, loaded: (crate::Video, crate::T5, crate::DeviceBuffer),
-                                     mut sequences: Vec<crate::generation::Sequence>, metrics: M) -> crate::Result<()> {
-    use std::io::Write;
-    use crate::config::PromptSource;
-    use crate::generation::Generator;
-    let g = &args.pipeline.generate;
-    let output = g.output.as_ref().ok_or("offline output is required")?;
-    let home = std::path::PathBuf::from(std::env::var("USERPROFILE")?);
-    let directory = if let Ok(relative) = output.directory.strip_prefix("outputs") {
-        home.join("Documents/Experiments/DIT/outputs").join(relative)
-    } else { crate::root().join(&output.directory) };
-    let out = directory.join(format!("{}-{}", stamp(), std::process::id()));
-    std::fs::create_dir_all(&out)?;
-    let mut generator = Generator::new(loaded)?.observe(metrics);
-    let (h,w,fps) = (generator.video.m.height, generator.video.m.width, generator.video.m.fps);
-    let argv: Vec<String> = std::env::args().collect();
-    let write_run = |sequences: &[crate::generation::Sequence]| -> crate::Result<()> {
-        let packages = std::fs::read_to_string(args.packages().join("mvp1.json"))?;
-        let calibration = std::fs::read_to_string(args.packages().join("calibration.json")).ok();
-        let snapshot = snapshot(&args.pipeline.value().to_string(), &argv, &packages, calibration.as_deref(),
-                                sequences, fps, generator.video.m.chunk * 4, generator.video.m.decoder_trim);
-        std::fs::write(out.join("run.json"), serde_json::to_vec_pretty(&snapshot)?)?;
-        Ok(())
-    };
-    write_run(&sequences)?;
-    let interactive = matches!(g.prompts, PromptSource::Interactive { .. });
-    let inbox = crate::prompts::Inbox::default();
-    if interactive {
-        inbox.listen(live_protocol::PORT)?;
-        let first = if let Some(p) = g.prompts.initial() { crate::Prompt { cut: Cut::New, text: p.into() } }
-            else { loop { if let Some(p) = inbox.take() { break p; } std::thread::sleep(std::time::Duration::from_millis(20)); } };
-        sequences.push(("interactive".into(), vec![Step { cut: first.cut, text: first.text, chunks: args.chunks }]));
-    }
-    let mut actual_sequences = Vec::new();
-    // the descent's metrics compare the frames of the first chain with the reference's (debug "descent")
-    let measuring = generator.video.descent().is_some_and(|d| d.measures());
-    let mut captured: Vec<Vec<u8>> = Vec::new();
-    // generate.rope_sweep: every chain again per M of height and width, the packages loaded once (rope.rs)
-    let points: Vec<Option<crate::config::SweepPoint>> = match &g.rope_sweep {
-        Some(points) => points.iter().copied().map(Some).collect(),
-        None => vec![None],
-    };
-    for (point_index, point) in points.iter().enumerate() {
-    let point_out = match point {
-        Some(m) => {
-            let rope = crate::rope::with_point(&args.pipeline.export.rope, *m);
-            let v = &mut generator.video;
-            let table = crate::rope::hw_table(&rope, (v.m.height, v.m.width), v.m.head_dim, v.m.hw_rows)?;
-            if v.m.hw_rows == 0 { return Err("generate.rope_sweep: these packages hold the RoPE table as a constant, export them again".into()); }
-            v.set_hw_rope(&table)?;
-            v.reseed(g.seed);
-            let dir = out.join(crate::rope::point_tag(*m));
-            std::fs::create_dir_all(&dir)?;
-            println!("[rope sweep] {} of {}: M height {} width {} mix {:?}", point_index + 1, points.len(), m.height, m.width, rope.ntk_pi_mix);
-            dir
-        }
-        None => out.clone(),
-    };
-    for (index, (id, steps)) in sequences.iter().enumerate() {
-        let path = point_out.join(format!("{id}.mp4"));
-        let mut a = ffmpeg_args(h,w,fps,&path);
-        // Encoding is explicit in the offline config; validation currently supports this codec/pixel format.
-        let at = a.iter().position(|s| s == "-crf").unwrap();
-        a[at + 1] = output.crf.to_string();
-        let mut child = std::process::Command::new("ffmpeg").args(a).stdin(std::process::Stdio::piped()).spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let mut emit = |frames: Vec<Vec<u8>>, _: &crate::Video, _: &str| -> crate::Result<()> {
-            for frame in frames {
-                input.write_all(&frame)?;
-                if measuring && index == 0 && point_index == 0 { captured.push(frame); }
-            }
-            Ok(())
-        };
-        let result = if interactive {
-            let first = crate::Prompt { cut: steps[0].cut, text: steps[0].text.clone() };
-            generator.interactive(first, &inbox, Some(args.chunks), &mut emit).map(Some)
-        } else { generator.script(steps, &mut emit).map(|()| None) };
-        drop(emit);
-        drop(input);
-        let actual_steps = match result {
-            Ok(steps) => steps,
-            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(e); }
-        };
-        if !child.wait()?.success() { return Err(format!("ffmpeg failed on {id}").into()); }
-        if point_index == 0 { actual_sequences.push((id.clone(), actual_steps.unwrap_or_else(|| steps.clone()))); }
-        println!("{}", path.display());
-    }
-    }
-    let packages = std::fs::read_to_string(args.packages().join("mvp1.json"))?;
-    let calibration = std::fs::read_to_string(args.packages().join("calibration.json")).ok();
-    let snapshot = snapshot(&args.pipeline.value().to_string(), &argv, &packages, calibration.as_deref(),
-                            &actual_sequences, fps, generator.video.m.chunk * 4, generator.video.m.decoder_trim);
-    std::fs::write(out.join("run.json"), serde_json::to_vec_pretty(&snapshot)?)?;
-    if let Some(report) = generator.video.kv_write() {
-        std::fs::write(out.join("kv_write.json"), serde_json::to_vec_pretty(&report.json())?)?;
-    }
-    if measuring {
-        let first = sequences.first().map(|(id, _)| id.clone()).unwrap_or_default();
-        write_descent(&out, generator.video.descent().unwrap(), g.descent.as_ref().and_then(|d| d.reference.as_deref()),
-                      &first, (h, w), &captured)?;
-    }
-    println!("{}", out.display());
-    generator.finish_metrics()?;
-    Ok(())
-}
+pub fn run<M: crate::telemetry::Probe>(args: &crate::Args, mut sequences: Vec<crate::generation::Sequence>, metrics: M) -> crate::Result<()> {
+    let mut offline = Offline::prepare(args, metrics, &sequences)?;
 
-/// descent.json and latent.f32 of a run measured for the descent (debug "descent"), against `reference` (a run
-/// folder, relative to the repository or absolute) when there is one: its latent, its frames of the chain `chain`.
-fn write_descent(out: &Path, d: &crate::video::Descent, reference: Option<&Path>, chain: &str, size: (usize, usize),
-                 frames: &[Vec<u8>]) -> crate::Result<()> {
-    let reference = reference.map(|r| crate::root().join(r));
-    let loaded = match &reference { Some(r) => Some(crate::descent::read_reference(r)?), None => None };
-    let mut report = d.report.json(&d.lambda, loaded.as_ref().map(|(v, l, s)| (v, &l[..], *s)));
-    report["size"] = serde_json::json!([size.0, size.1]);
-    if let (Some(dir), Some((value, _, _))) = (&reference, &loaded) {
-        let theirs = value["size"].as_array().and_then(|s| Some((s.first()?.as_u64()? as usize, s.get(1)?.as_u64()? as usize)));
-        if let Some(theirs) = theirs {
-            let video = dir.join(format!("{chain}.mp4"));
-            let reference_frames = crate::descent::read_frames(&video, theirs)?;
-            report["reference"]["pixels"] = crate::descent::compare_frames(frames, size, &reference_frames, theirs);
-        }
-        report["reference"]["run"] = serde_json::json!(dir.display().to_string());
+    // an interactive run is one chain, begun by its first prompt
+    let inbox = crate::prompts::Inbox::default();
+    let interactive = args.pipeline.generate.prompts.interactive();
+    if interactive {
+        let first = first_prompt(args, &inbox)?;
+        sequences.push(("interactive".into(), vec![Step::of(first, args.chunks)]));
     }
-    let latent: Vec<u8> = d.report.latent.iter().flat_map(|v| v.to_le_bytes()).collect();
-    std::fs::write(out.join("latent.f32"), latent)?;
-    std::fs::write(out.join("descent.json"), serde_json::to_vec_pretty(&report)?)?;
-    let s = &report["summary"];
-    println!("descent: relative entropy {:.4}, spatial {:.4}, temporal {:.3}; against the reference {}",
-             s["relative_entropy"].as_f64().unwrap_or(f64::NAN), s["spatial"].as_f64().unwrap_or(f64::NAN),
-             s["temporal"].as_f64().unwrap_or(f64::NAN), report.get("reference").map_or("none".to_string(), |r| {
-                 let mut r = r.clone();
-                 if let Some(m) = r.as_object_mut() { m.remove("fit"); }
-                 r.to_string()
-             }));
-    Ok(())
+
+    let (actual, captured) = offline.make_chains(&sequences, interactive.then_some(&inbox))?;
+    offline.record(&actual)?;
+    offline.write_reports(sequences.first().map_or("", |(id, _)| id.as_str()), &captured)?;
+    println!("{}", offline.out.display());
+    offline.generator.finish_metrics()
 }
 
 #[cfg(test)]
@@ -245,40 +224,6 @@ mod tests {
         let steps = chain_steps(&json!({"ref": "i.jsonl#2"}), 8, &dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(steps, [step(Cut::New, "c", 8), step(Cut::Same, "d", 8), step(Cut::Same, "e", 8)]);
-    }
-
-    /// run.json beside the videos: the configuration file and the flags as they were, the packages' manifest, where
-    /// the calibration put every resource, and the prompts of every chain with the second each one begins.
-    #[test]
-    fn a_run_keeps_what_made_it() {
-        let steps = [step(Cut::New, "a fox", 8), step(Cut::Scene, "a beach", 6)];
-        let run = snapshot(r#"{"mode": "offline", "seed": 0}"#, &["live".into(), "--chains".into(), "fox".into()],
-                           r#"{"height": 512, "kernels": "sage"}"#, Some(r#"{"weights": "disk"}"#),
-                           &[("fox".into(), steps.to_vec())], 24.0, 32, 3);
-        assert_eq!(run["config"]["mode"], "offline");
-        assert_eq!(run["args"], json!(["live", "--chains", "fox"]));
-        assert_eq!(run["packages"]["height"], 512);
-        assert_eq!(run["calibration"]["weights"], "disk");
-        assert_eq!(run["chains"]["fox"][1], json!({"cut": "scene", "text": "a beach", "chunks": 6,
-                                                    "begins_s": (8.0 * 32.0 - 3.0) / 24.0}));
-    }
-
-    #[test]
-    fn prompt_times_follow_encoded_frames_including_decoder_warmup() {
-        let steps = [step(Cut::New, "a", 1), step(Cut::Same, "b", 1),
-                     step(Cut::New, "c", 1), step(Cut::Same, "d", 1)];
-        let run = snapshot("[]", &[], "{}", None, &[("test".into(), steps.to_vec())], 24.0, 32, 3);
-        assert_eq!(run["chains"]["test"][1]["begins_s"], 29.0 / 24.0);
-        assert_eq!(run["chains"]["test"][2]["begins_s"], 61.0 / 24.0);
-        assert_eq!(run["chains"]["test"][3]["begins_s"], 90.0 / 24.0);
-    }
-
-    #[test]
-    fn frames_go_to_ffmpeg_as_raw_rgb() {
-        let a = ffmpeg_args(512, 928, 24.0, Path::new("o/fox.mp4"));
-        let joined = a.join(" ");
-        assert!(joined.contains("-f rawvideo -pix_fmt rgb24 -s 928x512 -r 24 -i -"), "{joined}");
-        assert!(joined.ends_with("-pix_fmt yuv420p o/fox.mp4") || joined.ends_with("-pix_fmt yuv420p o\\fox.mp4"), "{joined}");
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub fn unipc(shift: f64, steps: usize) -> (Vec<f32>, Vec<f32>) {
     (timesteps, coefficients)
 }
 
-/// (offset, bytes) of self_attn.norm_q.weight in a row of the pack, from its `<pack>.json` (bfloat16 only).
+// (offset, bytes) of self_attn.norm_q.weight in a row of the pack, from its `<pack>.json` (bfloat16 only).
 pub fn norm_q_slice(pack: &Value) -> Result<(usize, usize), String> {
     let entry = pack["layout"].as_array().and_then(|l| l.iter().find(|e| e["name"] == "self_attn.norm_q.weight"))
         .ok_or("the pack's layout has no self_attn.norm_q.weight")?;
@@ -556,6 +556,37 @@ pub fn main(argv: &[String]) -> i32 {
         println!("{}", table_row(&name, &run, &descent));
     }
     0
+}
+
+/// descent.json and latent.f32 of a run measured for the descent (debug "descent"), against `reference` (a run
+/// folder, relative to the repository or absolute) when there is one: its latent, its frames of the chain `chain`.
+pub fn write(out: &Path, d: &crate::video::Descent, reference: Option<&Path>, chain: &str, size: (usize, usize),
+             frames: &[Vec<u8>]) -> crate::Result<()> {
+    let reference = reference.map(|r| crate::root().join(r));
+    let loaded = match &reference { Some(r) => Some(read_reference(r)?), None => None };
+    let mut report = d.report.json(&d.lambda, loaded.as_ref().map(|(v, l, s)| (v, &l[..], *s)));
+    report["size"] = json!([size.0, size.1]);
+    if let (Some(dir), Some((value, _, _))) = (&reference, &loaded) {
+        let theirs = value["size"].as_array().and_then(|s| Some((s.first()?.as_u64()? as usize, s.get(1)?.as_u64()? as usize)));
+        if let Some(theirs) = theirs {
+            let video = dir.join(format!("{chain}.mp4"));
+            let reference_frames = read_frames(&video, theirs)?;
+            report["reference"]["pixels"] = compare_frames(frames, size, &reference_frames, theirs);
+        }
+        report["reference"]["run"] = json!(dir.display().to_string());
+    }
+    let latent: Vec<u8> = d.report.latent.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(out.join("latent.f32"), latent)?;
+    std::fs::write(out.join("descent.json"), serde_json::to_vec_pretty(&report)?)?;
+    let s = &report["summary"];
+    println!("descent: relative entropy {:.4}, spatial {:.4}, temporal {:.3}; against the reference {}",
+             s["relative_entropy"].as_f64().unwrap_or(f64::NAN), s["spatial"].as_f64().unwrap_or(f64::NAN),
+             s["temporal"].as_f64().unwrap_or(f64::NAN), report.get("reference").map_or("none".to_string(), |r| {
+                 let mut r = r.clone();
+                 if let Some(m) = r.as_object_mut() { m.remove("fit"); }
+                 r.to_string()
+             }));
+    Ok(())
 }
 
 #[cfg(test)]
